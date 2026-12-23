@@ -63,3 +63,53 @@ def test_wrong_query_dimension_raises(store):
 def test_query_must_be_1d(store):
     with pytest.raises(ValueError):
         BruteForceIndex(store).search(np.ones((2, 16)), k=3)
+
+
+@pytest.mark.parametrize("metric", ["cosine", "euclidean", "dot"])
+def test_batch_matches_single_queries(store, metric):
+    index = BruteForceIndex(store, metric)
+    queries = np.random.default_rng(5).standard_normal((12, 16))
+
+    batch = index.search_batch(queries, k=7)
+    assert len(batch) == 12
+    for q, result in zip(queries, batch):
+        single = index.search(q, k=7)
+        assert [i for i, _ in result] == [i for i, _ in single]
+        assert [s for _, s in result] == pytest.approx([s for _, s in single], abs=1e-4)
+
+
+def test_chunking_does_not_change_results(store):
+    index = BruteForceIndex(store, "cosine")
+    queries = np.random.default_rng(6).standard_normal((10, 16))
+    big = index.search_batch(queries, k=5, chunk_size=128)
+    small = index.search_batch(queries, k=5, chunk_size=3)
+    assert [[i for i, _ in r] for r in big] == [[i for i, _ in r] for r in small]
+
+
+def test_batch_k_larger_than_n(store):
+    out = BruteForceIndex(store).search_batch(np.ones((2, 16)), k=1000)
+    assert [len(r) for r in out] == [200, 200]
+
+
+def test_batch_empty_store():
+    out = BruteForceIndex(VectorStore(dim=4)).search_batch(np.ones((3, 4)), k=5)
+    assert out == [[], [], []]
+
+
+def test_batch_rejects_1d_queries_and_bad_args(store):
+    index = BruteForceIndex(store)
+    with pytest.raises(ValueError):
+        index.search_batch(np.ones(16), k=3)
+    with pytest.raises(ValueError):
+        index.search_batch(np.ones((2, 16)), k=0)
+    with pytest.raises(ValueError):
+        index.search_batch(np.ones((2, 16)), k=3, chunk_size=0)
+    with pytest.raises(ValueError):
+        index.search_batch(np.ones((2, 8)), k=3)
+
+
+def test_duplicate_vectors_are_both_returned():
+    s = VectorStore(dim=2)
+    s.add_batch(["a", "b", "c"], np.array([[1, 0], [1, 0], [0, 1]]))
+    ids = {i for i, _ in BruteForceIndex(s, "cosine").search([1, 0], k=2)}
+    assert ids == {"a", "b"}
