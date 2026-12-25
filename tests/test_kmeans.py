@@ -62,3 +62,85 @@ def test_input_validation(data):
         kmeans_plusplus_init(data, k=1000)
     with pytest.raises(ValueError):
         kmeans_plusplus_init(np.ones(10), k=2)
+
+
+from vectorforge.kmeans import kmeans
+
+
+@pytest.fixture
+def blobs():
+    rng = np.random.default_rng(7)
+    true_centers = np.array([[0, 0], [50, 50], [-50, 50]], dtype=np.float32)
+    data = np.vstack([c + rng.standard_normal((100, 2)) for c in true_centers])
+    return data.astype(np.float32), true_centers
+
+
+def test_recovers_well_separated_blobs(blobs):
+    data, true_centers = blobs
+    res = kmeans(data, k=3, seed=0)
+
+
+    blob_labels = [set(res.labels[i * 100:(i + 1) * 100].tolist()) for i in range(3)]
+    assert all(len(s) == 1 for s in blob_labels)
+    assert len({next(iter(s)) for s in blob_labels}) == 3
+
+
+    for tc in true_centers:
+        assert np.linalg.norm(res.centers - tc, axis=1).min() < 1.0
+
+
+def test_output_shapes(blobs):
+    data, _ = blobs
+    res = kmeans(data, k=3, seed=0)
+    assert res.centers.shape == (3, 2)
+    assert res.centers.dtype == np.float32
+    assert res.labels.shape == (300,)
+    assert res.labels.min() >= 0 and res.labels.max() < 3
+    assert res.inertia >= 0 and res.n_iter >= 1
+
+
+def test_k_equals_one_gives_the_mean():
+    data = np.random.default_rng(1).standard_normal((200, 5)).astype(np.float32)
+    res = kmeans(data, k=1, seed=0)
+    assert np.allclose(res.centers[0], data.mean(axis=0), atol=1e-4)
+
+
+def test_more_iterations_never_increase_inertia():
+    data = np.random.default_rng(2).standard_normal((500, 8)).astype(np.float32)
+    one = kmeans(data, k=10, max_iter=1, seed=3).inertia
+    many = kmeans(data, k=10, max_iter=30, seed=3).inertia
+    assert many <= one + 1e-3
+
+
+def test_same_seed_is_reproducible():
+    data = np.random.default_rng(4).standard_normal((300, 6)).astype(np.float32)
+    a = kmeans(data, k=8, seed=11)
+    b = kmeans(data, k=8, seed=11)
+    assert np.array_equal(a.centers, b.centers)
+    assert np.array_equal(a.labels, b.labels)
+
+
+def test_chunk_size_does_not_change_result():
+    data = np.random.default_rng(5).standard_normal((300, 6)).astype(np.float32)
+    big = kmeans(data, k=8, seed=1, chunk_size=8192)
+    small = kmeans(data, k=8, seed=1, chunk_size=7)
+    assert np.array_equal(big.labels, small.labels)
+
+
+def test_empty_clusters_do_not_produce_nan():
+    data = np.vstack([np.ones((30, 3)), np.arange(15, dtype=np.float32).reshape(5, 3)])
+    res = kmeans(data.astype(np.float32), k=6, seed=0)
+    assert np.all(np.isfinite(res.centers))
+    assert np.isfinite(res.inertia)
+
+
+def test_kmeans_input_validation():
+    data = np.ones((10, 2), dtype=np.float32)
+    with pytest.raises(ValueError):
+        kmeans(data, k=0)
+    with pytest.raises(ValueError):
+        kmeans(data, k=11)
+    with pytest.raises(ValueError):
+        kmeans(data, k=2, max_iter=0)
+    with pytest.raises(ValueError):
+        kmeans(np.ones(10), k=2)
