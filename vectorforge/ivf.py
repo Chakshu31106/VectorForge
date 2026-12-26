@@ -1,6 +1,6 @@
 import numpy as np
 from vectorforge.kmeans import kmeans, _assign
-from vectorforge.metrics import EPS, get_metric
+from vectorforge.metrics import EPS, euclidean_squared, get_metric
 
 def _normalize_rows(x):
     norms = np.sqrt(np.einsum("ij,ij->i", x, x))
@@ -65,7 +65,57 @@ class IVFIndex:
 
         return self
 
+        
 
+    def search(self, query, k: int = 10, nprobe: int = 8):
+        
+        self._require_built()
+        if k <= 0:
+            raise ValueError("k must be positive")
+        if nprobe <= 0:
+            raise ValueError("nprobe must be positive")
+
+        query = np.asarray(query, dtype=np.float32)
+        if query.ndim != 1:
+            raise ValueError("query must be a 1-D vector")
+
+    
+        q_cent = query
+        if self.metric.name == "cosine":
+            q_cent = _normalize_rows(query[None, :])[0]
+        cent_d2 = euclidean_squared(q_cent, self.centers)        
+
+        nlist = len(self.centers)
+        nprobe = min(nprobe, nlist)
+        if nprobe < nlist:
+            probe = np.argpartition(cent_d2, nprobe - 1)[:nprobe]
+        else:
+            probe = np.arange(nlist)
+
+    
+        parts = [self.list_rows(int(c)) for c in probe]
+        rows = np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+        if rows.size == 0:
+            return []
+
+        scores = self.metric.fn(query, self.store.vectors[rows]) 
+        key = -scores if self.metric.higher_is_better else scores   
+
+        k = min(k, rows.size)
+        if k < rows.size:
+            top = np.argpartition(key, k - 1)[:k]
+        else:
+            top = np.arange(rows.size)
+        top = top[np.argsort(key[top], kind="stable")]
+
+        return [(self.store.id_of(int(rows[i])), float(scores[i])) for i in top]
+
+    def search_batch(self, queries, k: int = 10, nprobe: int = 8):
+       
+        queries = np.asarray(queries, dtype=np.float32)
+        if queries.ndim != 2:
+            raise ValueError("queries must be a 2-D array of shape (Q, dim)")
+        return [self.search(q, k=k, nprobe=nprobe) for q in queries]
     def list_rows(self, cluster: int):
         self._require_built()
         return self._list_rows[self._list_offsets[cluster]:self._list_offsets[cluster + 1]]
