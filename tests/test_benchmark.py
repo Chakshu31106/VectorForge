@@ -1,0 +1,112 @@
+import csv
+import numpy as np
+import pytest
+from vectorforge.benchmark import COLUMNS, benchmark, format_table, time_queries, write_csv
+from vectorforge.synthetic import make_clustered, make_random
+
+
+
+def test_clustered_shapes_dtype_and_reproducibility():
+    a_data, a_q = make_clustered(500, 16, n_queries=20, seed=1)
+    b_data, b_q = make_clustered(500, 16, n_queries=20, seed=1)
+    assert a_data.shape == (500, 16) and a_q.shape == (20, 16)
+    assert a_data.dtype == np.float32 and a_q.dtype == np.float32
+    assert np.array_equal(a_data, b_data) and np.array_equal(a_q, b_q)
+
+
+def test_queries_are_not_rows_of_the_dataset():
+    data, queries = make_clustered(300, 8, n_queries=10, seed=2)
+    for q in queries:
+        assert not np.any(np.all(data == q, axis=1))
+
+
+def test_random_dataset_shapes():
+    data, queries = make_random(200, 12, n_queries=5, seed=0)
+    assert data.shape == (200, 12) and queries.shape == (5, 12)
+    assert data.dtype == np.float32
+
+
+def test_synthetic_validation():
+    with pytest.raises(ValueError):
+        make_clustered(0, 8)
+    with pytest.raises(ValueError):
+        make_clustered(10, 8, n_clusters=0)
+    with pytest.raises(ValueError):
+        make_random(10, 0)
+
+
+
+def test_time_queries_runs_each_query_once_after_warmup():
+    calls = []
+    queries = np.arange(10, dtype=np.float32).reshape(5, 2)
+    results, lat = time_queries(lambda q: calls.append(1) or "r", queries, warmup=2)
+    assert len(results) == 5 and len(lat) == 5
+    assert len(calls) == 5 + 2          
+    assert np.all(lat >= 0)
+
+
+@pytest.fixture(scope="module")
+def rows():
+    data, queries = make_clustered(800, 16, n_queries=30, n_clusters=10, seed=0)
+    return benchmark(data, queries, metric="euclidean", k=5, nlist=10,
+                     nprobes=[1, 2, 4, 10, 10, 50], dataset="test")
+
+
+def test_row_structure(rows):
+    assert rows[0]["algo"] == "brute"
+    assert rows[0]["recall"] == 1.0
+    assert all(set(r) == set(COLUMNS) for r in rows)
+    assert all(r["latency_ms_mean"] > 0 and r["latency_ms_p95"] > 0 for r in rows)
+    assert all(r["dataset"] == "test" and r["n"] == 800 and r["dim"] == 16 for r in rows)
+
+
+def test_nprobes_are_clamped_and_deduplicated(rows):
+    ivf_probes = [r["nprobe"] for r in rows if r["algo"] == "ivf"]
+    assert ivf_probes == [1, 2, 4, 10]
+
+
+def test_recall_is_non_decreasing_and_full_probe_is_exact(rows):
+    recalls = [r["recall"] for r in rows if r["algo"] == "ivf"]
+    for lower, higher in zip(recalls, recalls[1:]):
+        assert lower <= higher + 1e-9
+    assert all(0.0 <= r <= 1.0 for r in recalls)
+    assert recalls[-1] >= 0.99
+
+
+def test_default_nlist_is_reported():
+    data, queries = make_clustered(400, 8, n_queries=5, seed=0)
+    out = benchmark(data, queries, k=3, nprobes=[1])
+    assert out[1]["nlist"] == 20         
+
+
+def test_benchmark_validation():
+    data, queries = make_random(50, 8, n_queries=3)
+    with pytest.raises(ValueError):
+        benchmark(data, queries[:, :4])
+    with pytest.raises(ValueError):
+        benchmark(data, queries, k=0)
+    with pytest.raises(ValueError):
+        benchmark(data, queries, nprobes=[])
+    with pytest.raises(ValueError):
+        benchmark(data, queries, nprobes=[0])
+    with pytest.raises(ValueError):
+        benchmark(data[:0], queries)
+    with pytest.raises(ValueError):
+        benchmark(data.ravel(), queries)
+
+
+
+def test_csv_round_trip(rows, tmp_path):
+    path = tmp_path / "nested" / "out.csv"
+    write_csv(rows, path)
+    with open(path, newline="", encoding="utf-8") as f:
+        loaded = list(csv.DictReader(f))
+    assert list(loaded[0].keys()) == COLUMNS
+    assert len(loaded) == len(rows)
+    assert float(loaded[0]["recall"]) == 1.0
+
+
+def test_format_table_has_a_line_per_row(rows):
+    table = format_table(rows)
+    assert len(table.splitlines()) == len(rows) + 2
+    assert "brute" in table and "ivf" in table
