@@ -110,3 +110,35 @@ def test_format_table_has_a_line_per_row(rows):
     table = format_table(rows)
     assert len(table.splitlines()) == len(rows) + 2
     assert "brute" in table and "ivf" in table
+
+
+from vectorforge.benchmark import MB
+def test_brute_force_row_has_no_build_cost_and_speedup_one(rows):
+    bf = rows[0]
+    assert bf["build_time_s"] == 0.0
+    assert bf["index_mb"] == 0.0
+    assert bf["speedup"] == pytest.approx(1.0)
+
+
+def test_brute_force_memory_is_just_the_vectors(rows):
+    assert rows[0]["memory_mb"] == pytest.approx(800 * 16 * 4 / MB)
+
+
+def test_ivf_rows_share_one_build_time_and_memory(rows):
+    ivf_rows = [r for r in rows if r["algo"] == "ivf"]
+    assert all(r["build_time_s"] > 0 for r in ivf_rows)
+    assert len({r["build_time_s"] for r in ivf_rows}) == 1
+    assert len({r["memory_mb"] for r in ivf_rows}) == 1
+
+
+def test_ivf_index_memory_matches_the_arrays(rows):
+    expected = 10 * 16 * 4 + 800 * 8 + 11 * 8
+    ivf_row = next(r for r in rows if r["algo"] == "ivf")
+    assert ivf_row["index_mb"] == pytest.approx(expected / MB)
+    assert ivf_row["memory_mb"] == pytest.approx(rows[0]["memory_mb"] + expected / MB)
+
+
+def test_speedup_is_brute_latency_over_row_latency(rows):
+    bf_ms = rows[0]["latency_ms_mean"]
+    for r in rows:
+        assert r["speedup"] == pytest.approx(bf_ms / r["latency_ms_mean"])
