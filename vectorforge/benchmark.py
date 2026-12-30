@@ -1,20 +1,20 @@
 import csv
 import os
 import time
-
 import numpy as np
-
 from vectorforge.brute_force import BruteForceIndex
 from vectorforge.evaluation import mean_recall_at_k
 from vectorforge.ivf import IVFIndex
 from vectorforge.store import VectorStore
 
+MB = 1024 * 1024
+
 COLUMNS = ["dataset", "algo", "n", "dim", "metric", "k", "num_queries",
-           "nlist", "nprobe", "recall", "latency_ms_mean", "latency_ms_p95"]
+           "nlist", "nprobe", "recall", "latency_ms_mean", "latency_ms_p95",
+           "build_time_s", "memory_mb", "index_mb", "speedup"]
 
 
 def time_queries(search_fn, queries, warmup: int = 3):
-
     for q in queries[:warmup]:
         search_fn(q)
 
@@ -29,7 +29,6 @@ def time_queries(search_fn, queries, warmup: int = 3):
 
 def benchmark(data, queries, metric: str = "cosine", k: int = 10, nlist=None,
               nprobes=(1, 2, 4, 8, 16, 32), seed: int = 0, dataset: str = "custom"):
-
     data = np.asarray(data, dtype=np.float32)
     queries = np.asarray(queries, dtype=np.float32)
     if data.ndim != 2 or queries.ndim != 2:
@@ -46,33 +45,44 @@ def benchmark(data, queries, metric: str = "cosine", k: int = 10, nlist=None,
 
     store = VectorStore(dim=data.shape[1], capacity=len(data))
     store.add_batch(None, data)
+    vector_bytes = store.memory_bytes()
 
     base = {"dataset": dataset, "n": len(data), "dim": data.shape[1],
             "metric": metric, "k": k, "num_queries": len(queries)}
 
-    def make_row(algo, nlist_used, nprobe, recall, latencies):
+    def make_row(algo, nlist_used, nprobe, recall, latencies,
+                 build_time, index_bytes, bf_mean_ms):
+        mean_ms = float(latencies.mean() * 1000)
         return {**base, "algo": algo, "nlist": nlist_used, "nprobe": nprobe,
                 "recall": float(recall),
-                "latency_ms_mean": float(latencies.mean() * 1000),
-                "latency_ms_p95": float(np.percentile(latencies, 95) * 1000)}
-
+                "latency_ms_mean": mean_ms,
+                "latency_ms_p95": float(np.percentile(latencies, 95) * 1000),
+                "build_time_s": float(build_time),
+                "memory_mb": (vector_bytes + index_bytes) / MB,
+                "index_mb": index_bytes / MB,
+                "speedup": bf_mean_ms / mean_ms}
 
     bf = BruteForceIndex(store, metric)
     exact, bf_lat = time_queries(lambda q: bf.search(q, k), queries)
-    rows = [make_row("brute", 0, 0, 1.0, bf_lat)]
+    bf_mean_ms = float(bf_lat.mean() * 1000)
+    rows = [make_row("brute", 0, 0, 1.0, bf_lat, 0.0, 0, bf_mean_ms)]
 
-    ivf = IVFIndex(store, metric, nlist=nlist, seed=seed).build()
+    ivf = IVFIndex(store, metric, nlist=nlist, seed=seed)
+    start = time.perf_counter()
+    ivf.build()
+    build_time = time.perf_counter() - start
     nlist_used = len(ivf.centers)
+    index_bytes = ivf.memory_bytes()
 
     for nprobe in sorted({min(p, nlist_used) for p in nprobes}):
         approx, lat = time_queries(lambda q: ivf.search(q, k=k, nprobe=nprobe), queries)
         rows.append(make_row("ivf", nlist_used, nprobe,
-                             mean_recall_at_k(exact, approx, k), lat))
+                             mean_recall_at_k(exact, approx, k), lat,
+                             build_time, index_bytes, bf_mean_ms))
     return rows
 
 
 def write_csv(rows, path):
-
     path = os.fspath(path)
     parent = os.path.dirname(path)
     if parent:
@@ -85,10 +95,13 @@ def write_csv(rows, path):
 
 def format_table(rows):
     header = (f"{'algo':<6}{'nlist':>6}{'nprobe':>7}{'recall@k':>10}"
-              f"{'mean ms':>10}{'p95 ms':>10}")
+              f"{'mean ms':>10}{'p95 ms':>10}{'speedup':>9}"
+              f"{'build s':>9}{'mem MB':>9}{'index MB':>10}")
     lines = [header, "-" * len(header)]
     for r in rows:
         lines.append(f"{r['algo']:<6}{r['nlist']:>6}{r['nprobe']:>7}"
                      f"{r['recall']:>10.3f}{r['latency_ms_mean']:>10.3f}"
-                     f"{r['latency_ms_p95']:>10.3f}")
+                     f"{r['latency_ms_p95']:>10.3f}{r['speedup']:>9.2f}"
+                     f"{r['build_time_s']:>9.3f}{r['memory_mb']:>9.2f}"
+                     f"{r['index_mb']:>10.3f}")
     return "\n".join(lines)
