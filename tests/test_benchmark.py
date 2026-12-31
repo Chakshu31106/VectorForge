@@ -142,3 +142,59 @@ def test_speedup_is_brute_latency_over_row_latency(rows):
     bf_ms = rows[0]["latency_ms_mean"]
     for r in rows:
         assert r["speedup"] == pytest.approx(bf_ms / r["latency_ms_mean"])
+
+
+
+from vectorforge.benchmark import environment_info, run_suite
+
+
+def test_time_queries_with_repeats_runs_every_pass():
+    calls = []
+    queries = np.arange(10, dtype=np.float32).reshape(5, 2)
+    results, lat = time_queries(lambda q: calls.append(1) or "r", queries,
+                                warmup=1, repeats=3)
+    assert len(results) == 5 and len(lat) == 5
+    assert len(calls) == 5 * 3 + 1    
+    assert np.all(lat >= 0)
+
+
+def test_time_queries_rejects_bad_repeats():
+    with pytest.raises(ValueError):
+        time_queries(lambda q: None, np.ones((3, 2)), repeats=0)
+
+
+def test_benchmark_with_repeats_gives_valid_rows():
+    data, queries = make_clustered(500, 8, n_queries=10, n_clusters=8, seed=0)
+    out = benchmark(data, queries, k=3, nlist=8, nprobes=[1, 8], repeats=3)
+    assert out[0]["recall"] == 1.0
+    assert out[-1]["recall"] >= 0.99
+    assert all(r["latency_ms_mean"] > 0 for r in out)
+    with pytest.raises(ValueError):
+        benchmark(data, queries, repeats=0)
+
+
+def test_run_suite_covers_every_dataset_and_size():
+    messages = []
+    rows = run_suite([200, 400], datasets=["clustered", "random"], dim=8,
+                     n_queries=10, k=3, nprobes=[1, 4], repeats=1,
+                     progress=messages.append)
+    assert len(messages) == 4              
+    assert {r["dataset"] for r in rows} == {"clustered", "random"}
+    assert {r["n"] for r in rows} == {200, 400}
+    assert len(rows) == 4 * 3                      
+    assert all(r["dim"] == 8 for r in rows)
+
+
+def test_run_suite_validation():
+    with pytest.raises(ValueError):
+        run_suite([])
+    with pytest.raises(ValueError):
+        run_suite([100], datasets=["gaussian"])
+    with pytest.raises(ValueError):
+        run_suite([100], datasets=[])
+
+
+def test_environment_info_has_the_expected_keys():
+    info = environment_info()
+    assert {"python", "numpy", "platform", "machine", "cpu_count"} <= set(info)
+    assert info["numpy"] == np.__version__
