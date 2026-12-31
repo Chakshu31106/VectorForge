@@ -1,11 +1,15 @@
 import csv
 import os
+import platform
 import time
+
 import numpy as np
+
 from vectorforge.brute_force import BruteForceIndex
 from vectorforge.evaluation import mean_recall_at_k
 from vectorforge.ivf import IVFIndex
 from vectorforge.store import VectorStore
+from vectorforge.synthetic import make_clustered, make_random
 
 MB = 1024 * 1024
 
@@ -14,21 +18,29 @@ COLUMNS = ["dataset", "algo", "n", "dim", "metric", "k", "num_queries",
            "build_time_s", "memory_mb", "index_mb", "speedup"]
 
 
-def time_queries(search_fn, queries, warmup: int = 3):
+def time_queries(search_fn, queries, warmup: int = 3, repeats: int = 1):
+    if repeats <= 0:
+        raise ValueError("repeats must be positive")
+
     for q in queries[:warmup]:
         search_fn(q)
 
-    results = []
-    latencies = np.empty(len(queries), dtype=np.float64)
-    for i, q in enumerate(queries):
-        start = time.perf_counter()
-        results.append(search_fn(q))
-        latencies[i] = time.perf_counter() - start
-    return results, latencies
+    results = None
+    runs = np.empty((repeats, len(queries)), dtype=np.float64)
+    for r in range(repeats):
+        current = []
+        for i, q in enumerate(queries):
+            start = time.perf_counter()
+            current.append(search_fn(q))
+            runs[r, i] = time.perf_counter() - start
+        if results is None:
+            results = current
+    return results, np.median(runs, axis=0)
 
 
 def benchmark(data, queries, metric: str = "cosine", k: int = 10, nlist=None,
-              nprobes=(1, 2, 4, 8, 16, 32), seed: int = 0, dataset: str = "custom"):
+              nprobes=(1, 2, 4, 8, 16, 32), seed: int = 0, dataset: str = "custom",
+              repeats: int = 1):
     data = np.asarray(data, dtype=np.float32)
     queries = np.asarray(queries, dtype=np.float32)
     if data.ndim != 2 or queries.ndim != 2:
@@ -39,6 +51,8 @@ def benchmark(data, queries, metric: str = "cosine", k: int = 10, nlist=None,
         raise ValueError("data and queries must not be empty")
     if k <= 0:
         raise ValueError("k must be positive")
+    if repeats <= 0:
+        raise ValueError("repeats must be positive")
     nprobes = list(nprobes)
     if not nprobes or any(p <= 0 for p in nprobes):
         raise ValueError("nprobes must be a non-empty list of positive integers")
@@ -62,8 +76,9 @@ def benchmark(data, queries, metric: str = "cosine", k: int = 10, nlist=None,
                 "index_mb": index_bytes / MB,
                 "speedup": bf_mean_ms / mean_ms}
 
+
     bf = BruteForceIndex(store, metric)
-    exact, bf_lat = time_queries(lambda q: bf.search(q, k), queries)
+    exact, bf_lat = time_queries(lambda q: bf.search(q, k), queries, repeats=repeats)
     bf_mean_ms = float(bf_lat.mean() * 1000)
     rows = [make_row("brute", 0, 0, 1.0, bf_lat, 0.0, 0, bf_mean_ms)]
 
@@ -75,11 +90,47 @@ def benchmark(data, queries, metric: str = "cosine", k: int = 10, nlist=None,
     index_bytes = ivf.memory_bytes()
 
     for nprobe in sorted({min(p, nlist_used) for p in nprobes}):
-        approx, lat = time_queries(lambda q: ivf.search(q, k=k, nprobe=nprobe), queries)
+        approx, lat = time_queries(lambda q: ivf.search(q, k=k, nprobe=nprobe),
+                                   queries, repeats=repeats)
         rows.append(make_row("ivf", nlist_used, nprobe,
                              mean_recall_at_k(exact, approx, k), lat,
                              build_time, index_bytes, bf_mean_ms))
     return rows
+
+
+def run_suite(sizes, datasets=("clustered", "random"), dim: int = 128,
+              metric: str = "cosine", k: int = 10, n_queries: int = 200,
+              nprobes=(1, 2, 4, 8, 16, 32, 64), repeats: int = 3,
+              seed: int = 0, progress=None):
+    makers = {"clustered": make_clustered, "random": make_random}
+    sizes = list(sizes)
+    datasets = list(datasets)
+    if not sizes:
+        raise ValueError("sizes must not be empty")
+    unknown = [d for d in datasets if d not in makers]
+    if not datasets or unknown:
+        raise ValueError(f"datasets must be a non-empty subset of {list(makers)}; "
+                         f"got unknown: {unknown}")
+
+    rows = []
+    for dataset in datasets:
+        for n in sizes:
+            if progress:
+                progress(f"running {dataset}  n={n}  dim={dim}")
+            data, queries = makers[dataset](n, dim, n_queries, seed=seed)
+            rows.extend(benchmark(data, queries, metric=metric, k=k, nprobes=nprobes,
+                                  repeats=repeats, seed=seed, dataset=dataset))
+    return rows
+
+
+def environment_info():
+    return {
+        "python": platform.python_version(),
+        "numpy": np.__version__,
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "cpu_count": os.cpu_count(),
+    }
 
 
 def write_csv(rows, path):
